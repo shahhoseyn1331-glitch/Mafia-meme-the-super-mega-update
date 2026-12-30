@@ -4,6 +4,11 @@ on:
   push:
     branches: [ "main" ]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag (leave empty for latest)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -15,43 +20,53 @@ jobs:
     env:
       ANDROID_HOME: /usr/local/lib/android/sdk
       ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Extract MAFIA_MIM_3X_ANDROID.zip and locate project
+      - name: Download ZIP from Release and locate project
         id: project
         run: |
           set -e
           rm -rf _src
           mkdir -p _src
 
-          if [ -f "MAFIA_MIM_3X_ANDROID.zip" ]; then
-            echo "Found MAFIA_MIM_3X_ANDROID.zip in repo root."
-            unzip -q -o "MAFIA_MIM_3X_ANDROID.zip" -d _src
+          TAG="${{ github.event.inputs.release_tag }}"
+          if [ -n "$TAG" ]; then
+            API_URL="https://api.github.com/repos/${{ github.repository }}/releases/tags/${TAG}"
           else
-            ZIP_FILE=$(find . -path "./.git" -prune -o -path "./_src" -prune -o -iname "MAFIA_MIM_3X_ANDROID.zip" -print | head -n 1 || true)
-            if [ -n "$ZIP_FILE" ]; then
-              echo "Found ZIP: $ZIP_FILE"
-              unzip -q -o "$ZIP_FILE" -d _src
-            else
-              echo "No MAFIA_MIM_3X_ANDROID.zip found; checking extracted project files in repo."
-            fi
+            API_URL="https://api.github.com/repos/${{ github.repository }}/releases/latest"
           fi
+
+          curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "$API_URL" -o _src/release.json
+
+          ASSET_URL=$(grep -Eo '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]+\.zip"' _src/release.json \
+            | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+
+          if [ -z "$ASSET_URL" ]; then
+            echo "ERROR: No .zip asset found in release."
+            exit 1
+          fi
+
+          curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/octet-stream" \
+            "$ASSET_URL" -o _src/project.zip
+
+          unzip -q -o _src/project.zip -d _src
 
           SETTINGS=$(find _src -name "settings.gradle" -o -name "settings.gradle.kts" | head -n 1 || true)
           if [ -z "$SETTINGS" ]; then
-            SETTINGS=$(find . -path "./.git" -prune -o -path "./_src" -prune -o \( -name "settings.gradle" -o -name "settings.gradle.kts" \) -print | head -n 1 || true)
-          fi
-
-          if [ -z "$SETTINGS" ]; then
-            echo "ERROR: settings.gradle not found. Make sure MAFIA_MIM_3X_ANDROID.zip is committed to the main branch."
+            echo "ERROR: settings.gradle not found inside downloaded ZIP."
             exit 1
           fi
 
           ROOT_DIR=$(dirname "$SETTINGS")
-          echo "Project root: $ROOT_DIR"
           echo "root=$ROOT_DIR" >> "$GITHUB_OUTPUT"
 
       - name: Setup Java 17
@@ -60,27 +75,22 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Accept Android SDK licenses
+      - name: Accept SDK licenses
         run: |
           set -e
           mkdir -p "$ANDROID_HOME/licenses"
-          SDKMANAGER=""
-          for candidate in \
+          for p in \
             "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             "$ANDROID_HOME/cmdline-tools/20.0/bin/sdkmanager" \
             "$ANDROID_HOME/cmdline-tools/16.0/bin/sdkmanager"
           do
-            if [ -x "$candidate" ]; then
-              SDKMANAGER="$candidate"
+            if [ -x "$p" ]; then
+              set +o pipefail
+              yes | "$p" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+              set -o pipefail
               break
             fi
           done
-
-          if [ -n "$SDKMANAGER" ]; then
-            set +o pipefail
-            yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
-            set -o pipefail
-          fi
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -99,6 +109,6 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: MAFIA-MIM-3X-debug-apk
+          name: MAFIA-MIM-debug-apk
           path: ${{ steps.project.outputs.root }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
